@@ -1,0 +1,11 @@
+wp-config.php
+.env
+.env.*
+*.sql
+*.sql.gz
+*.pem
+*.key
+*.tfstate
+*.tfstate.*
+*.tfvars
+.terraform/
