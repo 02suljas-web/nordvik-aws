@@ -1,0 +1,592 @@
+# Nordvik Fastigheter AB | AWS slutuppgift
+# Region: eu-north-1 (Stockholm).
+# Bearbetad version av exporterad IaC Generator-mall, inte en exporterad stack.
+# Kontospecifika ID:n har ersatts med Ref/GetAtt/Sub.
+# Skapar nya resurser. Inte avsedd att uppdatera befintliga manuella resurser.
+# Ej driftsatt/testad som CloudFormation-stack.
+# Avgränsning: UserData är den ursprungliga Apache-testsidan.
+# WordPress, EFS-montering, databasdata och backupskript kräver separata steg.
+# En EC2-instans och Single-AZ RDS återger labbmiljöns begränsningar.
+# Auto Scaling, larm, logginsamling, budget och användar-IAM ingår inte i mallen.
+# EFS-mount targets har flyttats till app-subnäten; oanvänd HTTPS-regel borttagen.
+# S3-bucket får ett unikt namn från CloudFormation. Dataresurser behålls vid radering.
+# IAM-kapabilitet CAPABILITY_IAM krävs vid skapande.
+# OBS: Skapa inte en ny stack i befintlig labbmiljö enbart för dokumentation.
+# Den kan ge extra AWS-kostnader.
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Nordvik Fastigheter AB - normalized partial infrastructure template from AWS IaC Generator. Stockholm
+  (eu-north-1) only. Not a complete WordPress deployment.
+Parameters:
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  MySqlVersion:
+    Type: String
+    Default: 8.4.11
+    Description: MySQL version used in the original environment; verify availability before deployment.
+  DbMasterUsername:
+    Type: String
+    Default: admin
+    AllowedPattern: '[a-zA-Z][a-zA-Z0-9_]*'
+  DbMasterPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 41
+    Description: New DB master password; supply only during stack creation, never in GitHub.
+Resources:
+  NordvikVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+      - Key: Name
+        Value: nordvik-vpc
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+      - Key: Name
+        Value: nordvik-igw
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      InternetGatewayId:
+        Ref: InternetGateway
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      CidrBlock: 10.0.0.0/20
+      AvailabilityZone: eu-north-1a
+      MapPublicIpOnLaunch: false
+      Tags:
+      - Key: Name
+        Value: nordvik-subnet-public1
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      CidrBlock: 10.0.16.0/20
+      AvailabilityZone: eu-north-1b
+      MapPublicIpOnLaunch: false
+      Tags:
+      - Key: Name
+        Value: nordvik-subnet-public2
+  AppSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      CidrBlock: 10.0.128.0/20
+      AvailabilityZone: eu-north-1a
+      MapPublicIpOnLaunch: false
+      Tags:
+      - Key: Name
+        Value: nordvik-subnet-private1
+  AppSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      CidrBlock: 10.0.144.0/20
+      AvailabilityZone: eu-north-1b
+      MapPublicIpOnLaunch: false
+      Tags:
+      - Key: Name
+        Value: nordvik-subnet-private2
+  DbSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      CidrBlock: 10.0.160.0/24
+      AvailabilityZone: eu-north-1a
+      MapPublicIpOnLaunch: false
+      Tags:
+      - Key: Name
+        Value: nordvik-subnet-db1
+  DbSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      CidrBlock: 10.0.161.0/24
+      AvailabilityZone: eu-north-1b
+      MapPublicIpOnLaunch: false
+      Tags:
+      - Key: Name
+        Value: nordvik-subnet-db2
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      Tags:
+      - Key: Name
+        Value: nordvik-rtb-public
+  AppRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      Tags:
+      - Key: Name
+        Value: nordvik-rtb-private1
+  AppRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      Tags:
+      - Key: Name
+        Value: nordvik-rtb-private2
+  DbRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      Tags:
+      - Key: Name
+        Value: nordvik-rtb-db
+  PublicInternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId:
+        Ref: PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId:
+        Ref: InternetGateway
+  PublicSubnet1RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: PublicSubnet1
+      RouteTableId:
+        Ref: PublicRouteTable
+  PublicSubnet2RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: PublicSubnet2
+      RouteTableId:
+        Ref: PublicRouteTable
+  AppSubnet1RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: AppSubnet1
+      RouteTableId:
+        Ref: AppRouteTable1
+  AppSubnet2RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: AppSubnet2
+      RouteTableId:
+        Ref: AppRouteTable2
+  DbSubnet1RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: DbSubnet1
+      RouteTableId:
+        Ref: DbRouteTable
+  DbSubnet2RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: DbSubnet2
+      RouteTableId:
+        Ref: DbRouteTable
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP from internet
+      VpcId:
+        Ref: NordvikVpc
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 80
+        ToPort: 80
+        CidrIp: 0.0.0.0/0
+      Tags:
+      - Key: Name
+        Value: nordvik-sg-alb
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP only from ALB
+      VpcId:
+        Ref: NordvikVpc
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 80
+        ToPort: 80
+        SourceSecurityGroupId:
+          Ref: AlbSecurityGroup
+      Tags:
+      - Key: Name
+        Value: nordvik-sg-app
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: MySQL only from app
+      VpcId:
+        Ref: NordvikVpc
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 3306
+        ToPort: 3306
+        SourceSecurityGroupId:
+          Ref: AppSecurityGroup
+      Tags:
+      - Key: Name
+        Value: nordvik-sg-db
+  EfsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: NFS only from app
+      VpcId:
+        Ref: NordvikVpc
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 2049
+        ToPort: 2049
+        SourceSecurityGroupId:
+          Ref: AppSecurityGroup
+      Tags:
+      - Key: Name
+        Value: nordvik-sg-efs
+  SsmSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS only from app
+      VpcId:
+        Ref: NordvikVpc
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 443
+        ToPort: 443
+        SourceSecurityGroupId:
+          Ref: AppSecurityGroup
+      Tags:
+      - Key: Name
+        Value: nordvik-sg-ssm
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      VpcEndpointType: Interface
+      ServiceName:
+        Fn::Sub: com.amazonaws.${AWS::Region}.ssm
+      PrivateDnsEnabled: true
+      SubnetIds:
+      - Ref: AppSubnet1
+      SecurityGroupIds:
+      - Ref: SsmSecurityGroup
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      VpcEndpointType: Interface
+      ServiceName:
+        Fn::Sub: com.amazonaws.${AWS::Region}.ssmmessages
+      PrivateDnsEnabled: true
+      SubnetIds:
+      - Ref: AppSubnet1
+      SecurityGroupIds:
+      - Ref: SsmSecurityGroup
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      VpcEndpointType: Gateway
+      ServiceName:
+        Fn::Sub: com.amazonaws.${AWS::Region}.s3
+      RouteTableIds:
+      - Ref: AppRouteTable1
+      - Ref: AppRouteTable2
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+        - Id: nordvik-backup-30-days
+          Status: Enabled
+          ExpirationInDays: 30
+          NoncurrentVersionExpiration:
+            NoncurrentDays: 30
+      Tags:
+      - Key: Name
+        Value: nordvik-backup
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: ec2.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+      - PolicyName: nordvik-s3-backup-policy
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource:
+              Fn::GetAtt:
+              - BackupBucket
+              - Arn
+          - Effect: Allow
+            Action:
+            - s3:GetObject
+            - s3:PutObject
+            Resource:
+              Fn::Sub: ${BackupBucket.Arn}/*
+      Tags:
+      - Key: Name
+        Value: nordvik-ec2-role
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+      - Ref: WebRole
+  SharedFiles:
+    Type: AWS::EFS::FileSystem
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: bursting
+      BackupPolicy:
+        Status: ENABLED
+      LifecyclePolicies:
+      - TransitionToIA: AFTER_30_DAYS
+      FileSystemPolicy:
+        Version: '2012-10-17'
+        Statement:
+        - Sid: AllowViaMountTarget
+          Effect: Allow
+          Principal: '*'
+          Action:
+          - elasticfilesystem:ClientMount
+          - elasticfilesystem:ClientWrite
+          - elasticfilesystem:ClientRootAccess
+          Resource: '*'
+          Condition:
+            Bool:
+              elasticfilesystem:AccessedViaMountTarget: 'true'
+        - Sid: DenyUnencryptedTransport
+          Effect: Deny
+          Principal: '*'
+          Action: elasticfilesystem:*
+          Resource: '*'
+          Condition:
+            Bool:
+              aws:SecureTransport: 'false'
+        - Sid: DenyEfsEndpointAccess
+          Effect: Deny
+          Principal: '*'
+          Action: 'elasticfilesystem-endpoint:*'
+          Resource: '*'
+      FileSystemTags:
+      - Key: Name
+        Value: nordvik-efs
+  EfsMountTarget1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId:
+        Ref: SharedFiles
+      SubnetId:
+        Ref: AppSubnet1
+      SecurityGroups:
+      - Ref: EfsSecurityGroup
+  EfsMountTarget2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId:
+        Ref: SharedFiles
+      SubnetId:
+        Ref: AppSubnet2
+      SecurityGroups:
+      - Ref: EfsSecurityGroup
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Nordvik private DB subnets in two AZs
+      SubnetIds:
+      - Ref: DbSubnet1
+      - Ref: DbSubnet2
+      Tags:
+      - Key: Name
+        Value: nordvik-db-subnet-group
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: mysql
+      EngineVersion:
+        Ref: MySqlVersion
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: '20'
+      StorageType: gp2
+      StorageEncrypted: true
+      DBName: nordvik
+      MasterUsername:
+        Ref: DbMasterUsername
+      MasterUserPassword:
+        Ref: DbMasterPassword
+      Port: '3306'
+      DBSubnetGroupName:
+        Ref: DbSubnetGroup
+      VPCSecurityGroups:
+      - Ref: DbSecurityGroup
+      PubliclyAccessible: false
+      MultiAZ: false
+      AvailabilityZone: eu-north-1a
+      BackupRetentionPeriod: 1
+      Tags:
+      - Key: Name
+        Value: nordvik-db
+  WebInstance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+    - S3Endpoint
+    - SsmEndpoint
+    - SsmMessagesEndpoint
+    - AppSubnet1RouteAssociation
+    Properties:
+      ImageId:
+        Ref: LatestAmiId
+      InstanceType: t3.micro
+      SubnetId:
+        Ref: AppSubnet1
+      SecurityGroupIds:
+      - Ref: AppSecurityGroup
+      IamInstanceProfile:
+        Ref: WebInstanceProfile
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 2
+      BlockDeviceMappings:
+      - DeviceName: /dev/xvda
+        Ebs:
+          VolumeSize: 8
+          VolumeType: gp3
+          Encrypted: true
+          DeleteOnTermination: true
+      UserData:
+        Fn::Base64: |-
+          #!/bin/bash
+          dnf install -y httpd
+          systemctl enable httpd
+          systemctl start httpd
+          echo "<h1>Welcome to Nordvik</h1>" > /var/www/html/index.html
+      Tags:
+      - Key: Name
+        Value: nordvik-web
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn:
+    - PublicInternetRoute
+    - PublicSubnet1RouteAssociation
+    - PublicSubnet2RouteAssociation
+    Properties:
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Subnets:
+      - Ref: PublicSubnet1
+      - Ref: PublicSubnet2
+      SecurityGroups:
+      - Ref: AlbSecurityGroup
+      Tags:
+      - Key: Name
+        Value: nordvik-alb
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId:
+        Ref: NordvikVpc
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 5
+      UnhealthyThresholdCount: 2
+      Matcher:
+        HttpCode: '200'
+      Targets:
+      - Id:
+          Ref: WebInstance
+        Port: 80
+      Tags:
+      - Key: Name
+        Value: nordvik-tg-web
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn:
+        Ref: LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+      - Type: forward
+        TargetGroupArn:
+          Ref: WebTargetGroup
+Outputs:
+  AlbUrl:
+    Value:
+      Fn::Sub: http://${LoadBalancer.DNSName}
+  DbEndpoint:
+    Value:
+      Fn::GetAtt:
+      - Database
+      - Endpoint.Address
+  EfsId:
+    Value:
+      Ref: SharedFiles
+  BackupBucketName:
+    Value:
+      Ref: BackupBucket
+  WebInstanceId:
+    Value:
+      Ref: WebInstance
